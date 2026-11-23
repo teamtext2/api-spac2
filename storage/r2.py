@@ -377,8 +377,20 @@ def delete_message_attachments_from_contents(contents) -> int:
         for m in direct_url_pattern.finditer(content):
             extracted_urls.add(m.group(0))
 
-    deleted_count = 0
+    from urllib.parse import unquote
+    final_urls = set()
     for u in extracted_urls:
+        if "#thumb=" in u:
+            orig_u, thumb_part = u.split("#thumb=", 1)
+            if orig_u:
+                final_urls.add(orig_u)
+            if thumb_part:
+                final_urls.add(unquote(thumb_part))
+        else:
+            final_urls.add(u)
+
+    deleted_count = 0
+    for u in final_urls:
         if delete_media_url_from_r2_and_local(u):
             deleted_count += 1
 
