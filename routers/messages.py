@@ -86,7 +86,7 @@ async def api_get_undelivered_messages(username: str, token: str = Depends(get_a
 @router.get("/conversations/{username}")
 async def api_get_conversations(
     username: str,
-    limit: int = Query(50, ge=1, le=100),
+    limit: int = Query(100, ge=1, le=500),
     token: str = Depends(get_auth_token)
 ):
     username = username.strip().lower()
@@ -219,9 +219,9 @@ async def api_get_conversations(
                 if uemail:
                     user_meta[uemail] = r
 
-        # 8. Build final list
+        # 8. Build final list (deduplicated by canonical conversation id)
         from websocket.manager import active_connections
-        conversations = []
+        conv_map = {}
         for peer in all_peers:
             is_group = peer.startswith("group_")
             is_saved = not is_group and (peer == username or peer == email)
@@ -245,7 +245,7 @@ async def api_get_conversations(
 
             if is_group:
                 ginfo = group_meta.get(peer, {})
-                conversations.append({
+                item = {
                     "id": peer,
                     "username": peer,
                     "email": f"{peer}@group.text2chat",
@@ -259,9 +259,9 @@ async def api_get_conversations(
                     "lastMessage": formatted_lmsg,
                     "timestamp": ts,
                     "unreadCount": 0
-                })
+                }
             elif is_saved:
-                conversations.append({
+                item = {
                     "id": username,
                     "username": username,
                     "email": email or f"{username}@gmail.com",
@@ -275,13 +275,13 @@ async def api_get_conversations(
                     "lastMessage": formatted_lmsg,
                     "timestamp": ts,
                     "unreadCount": 0
-                })
+                }
             else:
                 uinfo = user_meta.get(peer, {})
-                peer_uname = uinfo.get("username") or peer
-                peer_email = uinfo.get("email") or f"{peer}@gmail.com"
+                peer_uname = (uinfo.get("username") or peer).strip().lower()
+                peer_email = (uinfo.get("email") or f"{peer_uname}@gmail.com").strip().lower()
                 is_online = peer_uname in active_connections
-                conversations.append({
+                item = {
                     "id": peer_uname,
                     "username": peer_uname,
                     "email": peer_email,
@@ -294,9 +294,15 @@ async def api_get_conversations(
                     "isSavedMessages": False,
                     "lastMessage": formatted_lmsg,
                     "timestamp": ts,
-                    "unreadCount": unread_map.get(peer_uname, 0)
-                })
+                    "unreadCount": unread_map.get(peer_uname, 0) + (unread_map.get(peer_email, 0) if peer_email != peer_uname else 0)
+                }
 
+            conv_key = item["id"]
+            existing_item = conv_map.get(conv_key)
+            if not existing_item or item["timestamp"] > existing_item["timestamp"]:
+                conv_map[conv_key] = item
+
+        conversations = list(conv_map.values())
         conversations.sort(key=lambda c: (1 if c.get("isSavedMessages") else 0, c.get("timestamp", 0)), reverse=True)
         return conversations[:limit]
     except Exception as e:
@@ -455,7 +461,7 @@ async def api_get_messages_history(
     username: str,
     partner: str = Query(...),
     before: float = Query(None),
-    limit: int = Query(20),
+    limit: int = Query(20, ge=1, le=100),
     token: str = Depends(get_auth_token)
 ):
     username = username.strip().lower()
@@ -484,7 +490,7 @@ async def api_get_messages_history(
 
             query = """
                 SELECT id, sender_id AS sender, recipient_id AS recipient, content AS text, 
-                       created_at, read_at, reactions, delivered, reply_to, forwarded_from
+                       created_at, read_at, reactions, delivered, update_id, reply_to, forwarded_from
                 FROM messages
                 WHERE LOWER(recipient_id) = $1
             """
@@ -509,7 +515,7 @@ async def api_get_messages_history(
 
             query = """
                 SELECT id, sender_id AS sender, recipient_id AS recipient, content AS text, 
-                       created_at, read_at, reactions, delivered, reply_to, forwarded_from
+                       created_at, read_at, reactions, delivered, update_id, reply_to, forwarded_from
                 FROM messages
                 WHERE ((LOWER(sender_id) = ANY($1::varchar[]) AND LOWER(recipient_id) = ANY($2::varchar[])) 
                     OR (LOWER(sender_id) = ANY($2::varchar[]) AND LOWER(recipient_id) = ANY($1::varchar[])))
@@ -560,8 +566,9 @@ async def api_get_messages_history(
                 "timestamp": ts,
                 "read_at": read_ts,
                 "reactions": reactions_dict,
-                "delivered": True if msg["recipient"] == username else msg["delivered"],
+                "delivered": True if (msg["recipient"] or "").strip().lower() == username else msg["delivered"],
                 "senderAvatar": sender_avatars.get(msg["sender"].strip().lower()) or DEFAULT_AVATAR_URL,
+                "update_id": msg.get("update_id") or 0,
                 "replyTo": msg.get("reply_to"),
                 "forwardedFrom": msg.get("forwarded_from"),
                 "forwarded": True if msg.get("forwarded_from") else False
@@ -587,7 +594,7 @@ async def api_mark_delivered(req: MarkDeliveredRequest, token: str = Depends(get
         uuids = [uuid.UUID(mid) for mid in req.message_ids if _is_valid_uuid(mid)]
         if uuids:
             await execute_pg_query(
-                "UPDATE messages SET delivered = TRUE WHERE recipient_id = $1 AND id = ANY($2::uuid[])",
+                "UPDATE messages SET delivered = TRUE WHERE LOWER(recipient_id) = $1 AND id = ANY($2::uuid[])",
                 recipient, uuids
             )
         return {"status": "success"}
@@ -610,7 +617,7 @@ async def api_mark_read(req: MarkReadRequest, token: str = Depends(get_auth_toke
         uuids = [uuid.UUID(mid) for mid in req.message_ids if _is_valid_uuid(mid)]
         if uuids:
             await execute_pg_query(
-                "UPDATE messages SET read_at = CURRENT_TIMESTAMP WHERE recipient_id = $1 AND id = ANY($2::uuid[])",
+                "UPDATE messages SET read_at = CURRENT_TIMESTAMP WHERE LOWER(recipient_id) = $1 AND id = ANY($2::uuid[])",
                 username, uuids
             )
         return {"status": "success"}
