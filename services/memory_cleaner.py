@@ -122,12 +122,8 @@ def purge_application_caches() -> Dict[str, Any]:
     """Purge stale in-memory application structures across all subsystems."""
     summary = {}
 
-    # 1. Purge Auth OTPs and rate limiters
-    try:
-        from routers.auth import purge_expired_auth_caches
-        summary["auth"] = purge_expired_auth_caches()
-    except Exception as e:
-        summary["auth_error"] = str(e)
+    # 1. Auth OTPs & rate-limiters now live in Cloudflare D1 (sever.spac2.com)
+    summary["auth"] = "offloaded_to_cloudflare_d1"
 
     # 2. Prune WebSocket manager caches
     try:
